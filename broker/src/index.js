@@ -35,6 +35,13 @@ CREATE INDEX IF NOT EXISTS messages_recipient_idx ON messages(recipient_session_
 `);
 
 const app = Fastify({ logger: true });
+// DELETE calls carry a JSON content type but no body. Accept an empty body as
+// an empty object instead of rejecting the request.
+app.addContentTypeParser("application/json", { parseAs: "string" }, (_request, body, done) => {
+  if (!body) return done(null, {});
+  try { done(null, JSON.parse(body)); }
+  catch (error) { error.statusCode = 400; done(error); }
+});
 const now = () => new Date().toISOString();
 const id = () => crypto.randomUUID();
 const token = () => crypto.randomBytes(32).toString("base64url");
@@ -163,6 +170,17 @@ app.post("/v1/inbox/:id/ack", async (request, reply) => {
   }
   return { ok: true };
 });
+// Only the sender may delete a message. A repeated delete is safe: it reports
+// that no message changed.
+app.delete("/v1/messages/:id", async (request, reply) => {
+  const sender = requireSession(request, reply); if (!sender || sender.error) return;
+  const result = db.prepare("DELETE FROM messages WHERE id=? AND sender_session_id=?").run(request.params.id, sender.id);
+  return { ok: true, deleted: result.changes > 0 };
+});
 
-app.setErrorHandler((error, _request, reply) => { app.log.error(error); reply.code(500).send({ error: "Internal server error" }); });
+app.setErrorHandler((error, _request, reply) => {
+  app.log.error(error);
+  const status = error.statusCode >= 400 && error.statusCode < 500 ? error.statusCode : 500;
+  reply.code(status).send({ error: status === 500 ? "Internal server error" : error.message });
+});
 await app.listen({ port, host: "0.0.0.0" });

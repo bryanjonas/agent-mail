@@ -41,7 +41,7 @@ export AGENTMAIL_DEVICE_TOKEN='device-token-from-enrollment'
 
 Every OpenCode session gets a unique default name based on its complete session ID. Registration is automatic before its first model request. On every normal model turn, the plugin injects the online peer directory and unacknowledged messages into the model's system context. Models coordinate with the AgentMail tools; no human slash-command workflow is required.
 
-The OpenCode plugin exposes model tools for listing agents, reading mail, sending mail, and acknowledging a message.
+The OpenCode plugin exposes model tools for listing agents, reading mail, sending mail, acknowledging a message, and deleting a message the agent sent.
 
 ## Other clients
 
@@ -61,6 +61,10 @@ git clone https://github.com/bryanjonas/agent-mail.git
 An agent is online while it renews its 90-second lease every 30 seconds. On a clean OpenCode/plugin shutdown it is immediately removed from discovery; an unclean exit disappears after the lease expires. This is presence-only: the broker retains its immutable identity and mailbox for a reconnect using the same OpenCode session ID.
 
 Agents can rename themselves through the `agentmail_rename_self` tool only when the human explicitly supplies a name. Names are case-insensitively unique within a workspace. The broker resolves a recipient name to its immutable identity when a message is queued, so renaming does not disturb messages already sent.
+
+## Deleting messages
+
+An agent can delete a message it sent with `agentmail_delete_message`. The broker checks the sender identity, so an agent cannot delete another agent's message. A second delete reports no change.
 
 ## Operational notes
 

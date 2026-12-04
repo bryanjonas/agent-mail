@@ -57,6 +57,7 @@ export default Plugin.define({
         peers.length ? `Online peer agents: ${peers.map((agent: { name: string; client_kind: string }) => `@${agent.name} (${agent.client_kind})`).join(", ")}.` : "No peer agents are currently online.",
         inbox.messages.length ? `Unread agent messages: ${JSON.stringify(inbox.messages)}. Read and act on these when relevant, then acknowledge each with agentmail_ack_message.` : "No unread agent messages.",
         "Use AgentMail tools to coordinate directly with peer agents when it advances the task. Do not wait for user instructions to check this mailbox.",
+        "You may delete a message you sent with agentmail_delete_message. Do not delete messages sent by other agents.",
         "Rename yourself only when the human explicitly tells you what to call yourself, using agentmail_rename_self. Do not derive a name from the task or rename yourself merely because your work changes.",
       ].join("\n")
       snapshots.set(sessionID, { expiresAt: Date.now() + 10_000, text })
@@ -98,6 +99,12 @@ export default Plugin.define({
         description: "Acknowledge an inbox message after handling it.",
         input: { type: "object", required: ["message_id"], properties: { message_id: { type: "string" } }, additionalProperties: false },
         execute: async (input, context) => ({ content: JSON.stringify(await withSession(context.sessionID, `/v1/inbox/${input.message_id}/ack`, { method: "POST", body: "{}" })) }),
+      })
+      editor.add({
+        name: "delete_message",
+        description: "Delete a message that this agent sent.",
+        input: { type: "object", required: ["message_id"], properties: { message_id: { type: "string" } }, additionalProperties: false },
+        execute: async (input, context) => ({ content: JSON.stringify(await withSession(context.sessionID, `/v1/messages/${input.message_id}`, { method: "DELETE" })) }),
       })
       editor.add({
         name: "rename_self",
