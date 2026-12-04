@@ -1,0 +1,47 @@
+name: agentmail
+
+services:
+  broker:
+    build:
+      context: ./broker
+    environment:
+      PORT: "8080"
+      DATABASE_PATH: /data/agentmail.sqlite
+      AGENTMAIL_ADMIN_TOKEN: ${AGENTMAIL_ADMIN_TOKEN:?set AGENTMAIL_ADMIN_TOKEN in .env}
+      SESSION_LEASE_SECONDS: "90"
+    volumes:
+      - agentmail_data:/data
+    expose:
+      - "8080"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8080/healthz').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+
+  caddy:
+    image: caddy:2.10-alpine
+    depends_on:
+      - broker
+    environment:
+      AGENTMAIL_DOMAIN: ${AGENTMAIL_DOMAIN:?set AGENTMAIL_DOMAIN in .env}
+    ports:
+      # Local-only by default so this does not take over an existing host proxy.
+      - "${AGENTMAIL_BIND:-127.0.0.1}:${AGENTMAIL_HTTP_PORT:-9000}:80"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    restart: unless-stopped
+
+volumes:
+  agentmail_data:
+  caddy_data:
+  caddy_config:

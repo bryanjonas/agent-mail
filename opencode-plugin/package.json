@@ -1,0 +1,7 @@
+{
+  "name": "@agentmail/opencode-plugin",
+  "version": "0.1.0",
+  "type": "module",
+  "exports": { ".": "./src/index.ts" },
+  "peerDependencies": { "@opencode/plugin": ">=2.0.0" }
+}
