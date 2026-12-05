@@ -33,6 +33,11 @@ CREATE TABLE IF NOT EXISTS messages (
 );
 CREATE INDEX IF NOT EXISTS messages_recipient_idx ON messages(recipient_session_id, acknowledged_at, created_at);
 `);
+// Older databases have no place to keep a chosen name after a session goes
+// offline. Add the column without rebuilding the table.
+if (!db.prepare("PRAGMA table_info(sessions)").all().some((column) => column.name === "preferred_name")) {
+  db.exec("ALTER TABLE sessions ADD COLUMN preferred_name TEXT");
+}
 
 const app = Fastify({ logger: true });
 // DELETE calls carry a JSON content type but no body. Accept an empty body as
@@ -47,6 +52,21 @@ const id = () => crypto.randomUUID();
 const token = () => crypto.randomBytes(32).toString("base64url");
 const hash = (value) => crypto.createHash("sha256").update(value).digest("hex");
 const lease = () => new Date(Date.now() + leaseSeconds * 1000).toISOString();
+const tombstone = (session) => `expired-${session.id}`;
+// An offline session must not keep its name reserved. Move that name to a
+// tombstone and remember it so the same session can reclaim it on reconnect.
+function releaseName(workspace, name, exceptID) {
+  const holder = db.prepare("SELECT id, display_name FROM sessions WHERE workspace=? AND display_name=? COLLATE NOCASE AND lease_expires_at < ? AND id<>?").get(workspace, name, now(), exceptID);
+  if (!holder) return;
+  db.prepare("UPDATE sessions SET display_name=?, preferred_name=? WHERE id=?").run(tombstone(holder), holder.display_name, holder.id);
+}
+function reclaimName(session) {
+  if (!session.preferred_name || !session.display_name.startsWith("expired-")) return session.display_name;
+  const taken = db.prepare("SELECT id FROM sessions WHERE workspace=? AND display_name=? COLLATE NOCASE AND id<>?").get(session.workspace, session.preferred_name, session.id);
+  if (taken) return session.display_name;
+  db.prepare("UPDATE sessions SET display_name=? WHERE id=?").run(session.preferred_name, session.id);
+  return session.preferred_name;
+}
 
 function fail(reply, code, message) {
   return reply.code(code).send({ error: message });
@@ -57,11 +77,11 @@ function bearer(request) {
 }
 function requireSession(request, reply) {
   const value = bearer(request);
-  if (!value) return fail(reply, 401, "Missing session credential");
+  if (!value) { fail(reply, 401, "Missing session credential"); return null; }
   const session = db.prepare("SELECT * FROM sessions WHERE token_hash = ?").get(hash(value));
-  if (!session) return fail(reply, 401, "Invalid session credential");
+  if (!session) { fail(reply, 401, "Invalid session credential"); return null; }
   const expires = new Date(session.lease_expires_at).getTime();
-  if (expires < Date.now()) return fail(reply, 401, "Session lease expired; register again");
+  if (expires < Date.now()) { fail(reply, 401, "Session lease expired; register again"); return null; }
   return session;
 }
 function publicSession(row) {
@@ -98,12 +118,14 @@ app.post("/v1/sessions", async (request, reply) => {
   const sessionToken = token();
   try {
     if (existing) {
+      const name = reclaimName(existing);
       db.prepare("UPDATE sessions SET last_seen_at=?, lease_expires_at=?, token_hash=? WHERE id=?").run(stamp, expires, hash(sessionToken), existing.id);
-      return reply.send({ session: publicSession({ ...existing, last_seen_at: stamp, lease_expires_at: expires }), session_token: sessionToken, reused: true });
+      return reply.send({ session: publicSession({ ...existing, display_name: name, last_seen_at: stamp, lease_expires_at: expires }), session_token: sessionToken, reused: true });
     }
-    const session = { id: id(), device_id: device.id, workspace, client_kind, client_session_id, display_name, token_hash: hash(sessionToken), created_at: stamp, last_seen_at: stamp, lease_expires_at: expires };
-    db.prepare(`INSERT INTO sessions (id,device_id,workspace,client_kind,client_session_id,display_name,token_hash,created_at,last_seen_at,lease_expires_at)
-      VALUES (@id,@device_id,@workspace,@client_kind,@client_session_id,@display_name,@token_hash,@created_at,@last_seen_at,@lease_expires_at)`).run(session);
+    releaseName(workspace, display_name, "");
+    const session = { id: id(), device_id: device.id, workspace, client_kind, client_session_id, display_name, preferred_name: display_name, token_hash: hash(sessionToken), created_at: stamp, last_seen_at: stamp, lease_expires_at: expires };
+    db.prepare(`INSERT INTO sessions (id,device_id,workspace,client_kind,client_session_id,display_name,preferred_name,token_hash,created_at,last_seen_at,lease_expires_at)
+      VALUES (@id,@device_id,@workspace,@client_kind,@client_session_id,@display_name,@preferred_name,@token_hash,@created_at,@last_seen_at,@lease_expires_at)`).run(session);
     return reply.code(201).send({ session: publicSession(session), session_token: sessionToken, reused: false });
   } catch (error) {
     if (String(error).includes("UNIQUE constraint failed: sessions.workspace, sessions.display_name")) return fail(reply, 409, "That name is already in use in this workspace");
@@ -122,7 +144,7 @@ app.post("/v1/sessions/heartbeat", async (request, reply) => {
 // reconnects later.
 app.delete("/v1/sessions/current", async (request, reply) => {
   const session = requireSession(request, reply); if (!session || session.error) return;
-  db.prepare("UPDATE sessions SET lease_expires_at=? WHERE id=?").run(now(), session.id);
+  db.prepare("UPDATE sessions SET lease_expires_at=?, preferred_name=CASE WHEN display_name LIKE 'expired-%' THEN preferred_name ELSE display_name END, display_name=? WHERE id=?").run(now(), tombstone(session), session.id);
   return reply.code(204).send();
 });
 app.get("/v1/whoami", async (request, reply) => {
@@ -138,7 +160,8 @@ app.patch("/v1/whoami", async (request, reply) => {
   const session = requireSession(request, reply); if (!session || session.error) return;
   const name = request.body?.display_name;
   if (!validName(name)) return fail(reply, 400, "Invalid display_name");
-  try { db.prepare("UPDATE sessions SET display_name=? WHERE id=?").run(name, session.id); }
+  releaseName(session.workspace, name, session.id);
+  try { db.prepare("UPDATE sessions SET display_name=?, preferred_name=? WHERE id=?").run(name, name, session.id); }
   catch (error) { if (String(error).includes("UNIQUE constraint failed")) return fail(reply, 409, "That name is already in use in this workspace"); throw error; }
   return { session: publicSession({ ...session, display_name: name }) };
 });
@@ -148,7 +171,7 @@ app.post("/v1/messages", async (request, reply) => {
   if (!validName(to) || typeof body !== "string" || !body.trim() || typeof idempotency_key !== "string" || idempotency_key.length < 8) return fail(reply, 400, "to, non-empty body, and an idempotency_key of at least 8 characters are required");
   const previous = db.prepare("SELECT * FROM messages WHERE sender_session_id=? AND idempotency_key=?").get(sender.id, idempotency_key);
   if (previous) return { message: previous, idempotent: true };
-  const recipient = db.prepare("SELECT * FROM sessions WHERE workspace=? AND display_name=? COLLATE NOCASE").get(sender.workspace, to);
+  const recipient = db.prepare("SELECT * FROM sessions WHERE workspace=? AND display_name=? COLLATE NOCASE AND lease_expires_at >= ?").get(sender.workspace, to, now());
   if (!recipient) return fail(reply, 404, "Recipient not found in this workspace");
   const message = { id: id(), workspace: sender.workspace, sender_session_id: sender.id, recipient_session_id: recipient.id, subject: String(subject).slice(0, 200), body, idempotency_key, created_at: now() };
   db.prepare(`INSERT INTO messages (id,workspace,sender_session_id,recipient_session_id,subject,body,idempotency_key,created_at)
